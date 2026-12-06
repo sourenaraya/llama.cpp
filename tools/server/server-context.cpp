@@ -397,6 +397,13 @@ struct server_slot {
     void prompt_clear() {
         SLT_TRC(*this, "clearing prompt with %zu tokens\n", prompt.tokens.size());
 
+        // wait for in-flight async compute before the cells can be freed and reused by another slot,
+        // with pipeline parallelism the graph compute is still running on the GPU after the decode returns
+        llama_synchronize(ctx_tgt);
+        if (ctx_dft) {
+            llama_synchronize(ctx_dft);
+        }
+
         mem.seq_rm(id, -1, -1);
 
         prompt.clear();
