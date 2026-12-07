@@ -770,10 +770,11 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         if (!mask || Q->ne[0] == 40 || Q->ne[0] == 72) {
             return BEST_FATTN_KERNEL_NONE;
         }
+        float logit_softcap = 0.0f;
+        memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
+        // the MMA f16 rows kernel is instantiated with softcap only for these head sizes
+        const bool mma_softcap_ok = logit_softcap == 0.0f || Q->ne[0] == 128 || Q->ne[0] == 256 || Q->ne[0] == 512;
         if (GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc)) {
-            float logit_softcap = 0.0f;
-            memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
-
             // the vec kernel reads quantized/bf16/f8 K/V in place, the MMA kernel would convert the whole cache to f16
             // only for K/V pairs with a compiled vec kernel, the f16 fallback of the vec kernel also converts the whole cache
             const bool vec_rows = n_kv % FATTN_KQ_STRIDE == 0 &&
@@ -782,9 +783,13 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
             if (vec_rows) {
                 return BEST_FATTN_KERNEL_VEC;
             }
-            return BEST_FATTN_KERNEL_MMA_F16;
+            if (mma_softcap_ok) {
+                return BEST_FATTN_KERNEL_MMA_F16;
+            }
+            return BEST_FATTN_KERNEL_NONE;
         }
-        if (amd_wmma_available(cc)) {
+        // the MMA f16 kernel gathers K/V rows only for DKQ <= 256 on AMD
+        if (amd_wmma_available(cc) && Q->ne[0] <= 256 && mma_softcap_ok) {
             return BEST_FATTN_KERNEL_MMA_F16;
         }
         // the tile kernel gathers K/V rows only for the general head sizes (see launch_fattn_tile_switch_ncols2)
