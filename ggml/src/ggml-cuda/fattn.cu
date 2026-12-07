@@ -938,23 +938,38 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         return kv_rows || gqa_ratio % 4 != 0 ? BEST_FATTN_KERNEL_NONE : BEST_FATTN_KERNEL_TILE;
     }
 
-    // without a bias only the MMA and vec kernels read K/V through kv_rows
+    // without a bias only the MMA and vec kernels read K/V through kv_rows; on archs without tensor cores (f.ex. RDNA2) the tile kernel does
     if (kv_rows) {
-        if (!(GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) && mask)) {
+        if (!mask || Q->ne[0] == 40 || Q->ne[0] == 72) {
             return BEST_FATTN_KERNEL_NONE;
         }
         float logit_softcap = 0.0f;
         memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
-
-        // the vec kernel reads quantized/bf16/f8 K/V in place, the MMA kernel would convert the whole cache to f16
-        // only for K/V pairs with a compiled vec kernel, the f16 fallback of the vec kernel also converts the whole cache
-        const bool vec_rows = n_kv % FATTN_KQ_STRIDE == 0 &&
-            (K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16) && K->type != GGML_TYPE_F32 && V->type != GGML_TYPE_F32 &&
-            Q->ne[1] == 1 && logit_softcap == 0.0f && ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr;
-        if (vec_rows) {
-            return BEST_FATTN_KERNEL_VEC;
+        // the MMA f16 rows kernel is instantiated with softcap only for these head sizes
+        const bool mma_softcap_ok = logit_softcap == 0.0f || Q->ne[0] == 128 || Q->ne[0] == 256 || Q->ne[0] == 512;
+        if (GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc)) {
+            // the vec kernel reads quantized/bf16/f8 K/V in place, the MMA kernel would convert the whole cache to f16
+            // only for K/V pairs with a compiled vec kernel, the f16 fallback of the vec kernel also converts the whole cache
+            const bool vec_rows = n_kv % FATTN_KQ_STRIDE == 0 &&
+                (K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16) && K->type != GGML_TYPE_F32 && V->type != GGML_TYPE_F32 &&
+                Q->ne[1] == 1 && logit_softcap == 0.0f && ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr;
+            if (vec_rows) {
+                return BEST_FATTN_KERNEL_VEC;
+            }
+            if (mma_softcap_ok) {
+                return BEST_FATTN_KERNEL_MMA_F16;
+            }
+            return BEST_FATTN_KERNEL_NONE;
         }
-        return Q->ne[0] != 40 && Q->ne[0] != 72 ? BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_NONE;
+        // the MMA f16 kernel gathers K/V rows only for DKQ <= 256 on AMD
+        if (amd_wmma_available(cc) && Q->ne[0] <= 256 && mma_softcap_ok) {
+            return BEST_FATTN_KERNEL_MMA_F16;
+        }
+        // the tile kernel gathers K/V rows only for the general head sizes (see launch_fattn_tile_switch_ncols2)
+        if (Q->ne[0] > 512 || Q->ne[0] == 320 || Q->ne[0] == 192) {
+            return BEST_FATTN_KERNEL_NONE;
+        }
+        return BEST_FATTN_KERNEL_TILE;
     }
 
     // On RDNA4 and RDNA3 the tile kernel is used for q4_0 and q8_0 K/V with GQA and few Q columns, its configs were tuned on RDNA4.
