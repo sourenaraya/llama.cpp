@@ -63,6 +63,24 @@ void ggml_cuda_flash_attn_ext_tile(ggml_backend_cuda_context & ctx, ggml_tensor 
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
 
+    // Native q8_0 K/V in the RDNA2 tile loader: no f16 conversion of the cache. Fork-local experiment.
+    if constexpr (GGML_CUDA_FA_Q8_0_Q8_0) {
+        float logit_softcap = 0.0f;
+        memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
+
+        const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+        if (K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0 &&
+                K->ne[0] == 256 && V->ne[0] == 256 &&
+                dst->src[5] != nullptr && logit_softcap == 0.0f &&
+                !ggml_flash_attn_ext_bias_is_indexed(dst) &&
+                GGML_CUDA_CC_IS_RDNA2(cc) &&
+                ggml_is_contiguously_allocated(K) && ggml_is_contiguously_allocated(V)) {
+            // Direct case call: switch_head_size<Q8_0, Q8_0> would instantiate every head size, and only 256 has an instance.
+            ggml_cuda_flash_attn_ext_tile_case<256, 256, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst);
+            return;
+        }
+    }
+
     if constexpr (GGML_CUDA_FA_F16_F16) {
         if (K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16) {
             ggml_cuda_flash_attn_ext_tile_switch_head_size<GGML_TYPE_F16, GGML_TYPE_F16>(ctx, dst);

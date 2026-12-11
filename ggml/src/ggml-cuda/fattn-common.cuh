@@ -941,6 +941,8 @@ template <ggml_type type>
 static __host__ __device__ auto ggml_cuda_fattn_kv_dtype() {
     if constexpr (type == GGML_TYPE_F16) {
         return half2{};
+    } else if constexpr (type == GGML_TYPE_Q8_0) {
+        return char{}; // native quantized source: strides and offsets are in bytes
     } else {
         static_assert(type == -1, "bad type");
     }
@@ -992,6 +994,74 @@ constexpr __device__ dequantize_V_t get_dequantize_V() {
         static_assert(type_V == -1, "bad type");
         return nullptr;
     }
+}
+
+// Native quantized K/V load for the tile kernel (fork-local q8_0 experiment): gathers rows through
+// the index list and dequantizes from the stored layout into the LDS staging buffer during the copy.
+// Source strides are in bytes; j_offset is the element offset of the tile's first column.
+template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection, ggml_type kv_type, typename T_dst>
+static __device__ __forceinline__ void flash_attn_load_tile_quant(
+        const char * const __restrict__ KV, T_dst * const __restrict__ tile_KV, const int D2, const int stride_bytes,
+        const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices, const int j_offset) {
+    static_assert(std::is_same_v<T_dst, half2>, "quantized tile staging supports half2 only");
+    // Dequant chunks are ne_deq=8 elements at offsets j_offset + k*8. nbatch_K % 8 == 0 is asserted by the
+    // kernel's own (nbatch_K/2) % cpy_ne check and j_offset is a multiple of nbatch_K, so chunk starts stay
+    // 8-aligned and can never cross a 32-element q8_0 block boundary (s % 32 in {0,8,16,24}, s+8 <= 32).
+    static_assert(J % 8 == 0, "bad J for quantized staging");
+
+    constexpr int cpy_nb = 16;
+    constexpr int cpy_ne = cpy_nb / 4; // output half2 chunks per copy
+    constexpr int ne_deq = 2*cpy_ne;   // source elements per chunk; stays within one q8_0 block when j_offset % 32 == 0
+    constexpr dequantize_V_t deq = get_dequantize_V<kv_type, half, ne_deq>();
+
+    static_assert((J/2) % cpy_ne == 0, "bad J");
+
+    // K/V data is loaded with decreasing granularity for D for better memory bandwidth.
+    const int chunks_per_row = D2 / cpy_ne;
+
+    auto load_step = [&] __device__ (const int n) {
+        const int stride_k = warp_size >> n;
+        if (stride_k == 0) {
+            return;
+        }
+
+        const int k0_start = stride_k == warp_size ? 0 : chunks_per_row - chunks_per_row % (2*stride_k);
+        const int k0_stop  =                             chunks_per_row - chunks_per_row % (1*stride_k);
+        const int stride_i = warp_size / stride_k;
+
+        if (k0_start == k0_stop) {
+            return;
+        }
+
+#pragma unroll
+        for (int i0 = 0; i0 < I; i0 += nwarps*stride_i) {
+            const int i = i0 + threadIdx.y*stride_i + (stride_k == warp_size ? 0 : threadIdx.x / stride_k);
+
+            if (i0 + nwarps*stride_i > I && i >= I) {
+                break;
+            }
+
+#pragma unroll
+            for (int k0 = k0_start; k0 < k0_stop; k0 += stride_k) {
+                const int k = k0 + (stride_k == warp_size ? threadIdx.x : threadIdx.x % stride_k);
+
+                __align__(16) half2 tmp[cpy_ne] = {};
+                if (!oob_check || i < i_sup) {
+                    const char * row;
+                    if constexpr (KV_indirection) {
+                        const int64_t i_KV = indices ? max(indices[k_VKQ_0 + i], 0) : k_VKQ_0 + i;
+                        row = KV + i_KV*stride_bytes;
+                    } else {
+                        row = KV + int64_t(k_VKQ_0 + i)*stride_bytes;
+                    }
+                    deq(row, tmp, j_offset + k*ne_deq);
+                }
+
+                ggml_cuda_memcpy_1<cpy_nb>(tile_KV + i*stride_tile + k*cpy_ne, tmp);
+            }
+        }
+    };
+    ggml_cuda_unroll<7>{}(load_step);
 }
 
 template <int ncols1>
