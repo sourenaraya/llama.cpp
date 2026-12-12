@@ -69,9 +69,15 @@ void ggml_cuda_flash_attn_ext_tile(ggml_backend_cuda_context & ctx, ggml_tensor 
         memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
 
         const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+#ifdef GGML_USE_HIP
+        // Sparse-eligible shapes stay on the f16 path: the quantized loader does not implement sparse gather.
+        const bool sparse_eligible = ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst, 256, 256);
+#else
+        constexpr bool sparse_eligible = false;
+#endif
         if (K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0 &&
-                K->ne[0] == 256 && V->ne[0] == 256 &&
-                dst->src[5] != nullptr && logit_softcap == 0.0f &&
+                K->ne[0] == 256 && V->ne[0] == 256 && logit_softcap == 0.0f &&
+                !sparse_eligible &&
                 !ggml_flash_attn_ext_bias_is_indexed(dst) &&
                 GGML_CUDA_CC_IS_RDNA2(cc) &&
                 ggml_is_contiguously_allocated(K) && ggml_is_contiguously_allocated(V)) {
