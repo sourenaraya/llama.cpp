@@ -640,6 +640,8 @@ struct common_params {
         bool cpu_share     = false;
     } moe_cache_fit_keep;
 
+    std::string kv_mmap_dir; // directory for the mapped K/V file of the sparse attention layers, empty = off
+
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
 
     // multimodal models (see tools/mtmd)
