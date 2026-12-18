@@ -1078,7 +1078,9 @@ int32_t server_prompt::get_shareable_prefix(const server_tokens & input, bool ex
     }
 
     // the live state is past the split, only a checkpoint can be shared
-    return get_reuse(n, has_new_tokens, 0, INT32_MAX).n_past;
+    // ckpt_exact=false: this caller was written against the range-based lookup; the exact-state
+    // variant applies to the main reuse path in server-context.cpp (#25592)
+    return get_reuse(n, has_new_tokens, 0, INT32_MAX, false).n_past;
 }
 
 server_slot_donor server_slot_sched::select_donor(const std::vector<server_slot_info> & slots, const server_task & task, int id_slot, int32_t n_have) const {
