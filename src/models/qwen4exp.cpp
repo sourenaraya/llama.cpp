@@ -1055,7 +1055,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
     cb(pooled, "indexer_k", il);
 
-    return build_qsa_mask(inp_kpool, pooled, cur, inp_pos, sel_rows, il);
+    return build_qsa_mask(inp_kpool, pooled, cur, inp_pos, sel_rows, il, gather_rows, gather_mask);
 }
 
 // same as build_qsa_sel, without memory: the ubatch holds the whole sequence
@@ -1101,7 +1101,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
         ggml_tensor *           cur,
         ggml_tensor *           inp_pos,
         ggml_tensor **          sel_rows,
-        int                     il) {
+        int                     il,
+        ggml_tensor **          gather_rows,
+        ggml_tensor **          gather_mask) {
     const int64_t idx_dim = hparams.indexer_head_size;
     const int64_t n_idx_h = hparams.indexer_n_head;
     const int64_t kpool   = inp_kpool->kpool;
